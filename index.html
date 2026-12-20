@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-YxurEg7bsfiMS/bdn7Q9kSJw9BTnQs4boHH1HozS+KE='; style-src 'sha256-yatiKggBTMHAyZKTiEFeu0e5jtqYIe1spX248M8dpyQ='; connect-src https://login.microsoftonline.com https://estate-run-relay.heath-c37.workers.dev; img-src 'none'; form-action 'none'; base-uri 'none'">
+<title>Estate approval</title>
+<style>
+body{font:18px/1.5 system-ui,sans-serif;margin:0;padding:16px;background:#F7F5F0;color:#0E1C2C}
+h1{font-size:22px;margin:0 0 12px}
+dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 12px;margin:0 0 12px}
+dt{font-weight:600}dd{margin:0;word-break:break-all}
+pre{font:15px/1.45 ui-monospace,monospace;white-space:pre-wrap;word-break:break-all;background:#fff;border:1px solid #3E5A76;padding:10px;margin:0 0 12px}
+.ln{color:#3E5A76;user-select:none}
+.bad{background:#9A4632;color:#fff;padding:0 2px}
+.warn{background:#9A4632;color:#fff;padding:10px;margin:0 0 12px;font-weight:600}
+.ok{background:#0E1C2C;color:#F7F5F0;padding:10px;margin:0 0 12px}
+button{font:inherit;font-size:19px;padding:12px 18px;margin:0 8px 8px 0;border:0;border-radius:6px}
+#approve{background:#0E1C2C;color:#F7F5F0}#deny{background:#ddd;color:#0E1C2C}
+.hidden{display:none}
+</style>
+</head>
+<body>
+<h1>Estate approval</h1>
+<div id="msg"></div>
+<div id="req" class="hidden">
+<p>Approve only if you have read the whole script below and want it run as root. Judge only this page, never the Signal text.</p>
+<dl>
+<dt>Host</dt><dd id="f-host"></dd>
+<dt>Script name</dt><dd id="f-name"></dd>
+<dt>Fingerprint</dt><dd id="f-sha"></dd>
+<dt>Size</dt><dd id="f-size"></dd>
+<dt>Expires</dt><dd id="f-exp"></dd>
+</dl>
+<div id="chars"></div>
+<pre id="text"></pre>
+<button id="approve" type="button">Approve: sign in</button><button id="deny" type="button">Deny</button>
+</div>
+<script>
+'use strict';
+(function () {
+  var TENANT = '4b6871fc-8604-4f40-9ac8-e151ab3027be', CLIENT = '5ab9f57b-b6c2-457c-8b60-914ca873b3f7', RELAY = 'https://estate-run-relay.heath-c37.workers.dev/';
+  var PAGE = location.origin + location.pathname;
+  var KEY = 'estate-run-approval';
+  var $ = function (id) { return document.getElementById(id); };
+  function say(text, cls) { var m = $('msg'); m.textContent = text; m.className = cls || 'warn'; }
+  if (window.top !== window.self) { document.body.textContent = 'Refused: this page may not be framed.'; return; }
+
+  function b64urlToBytes(s) {
+    if (!/^[A-Za-z0-9_-]+$/.test(s)) throw new Error('link is not base64url');
+    s = s.replace(/-/g, '+').replace(/_/g, '/'); while (s.length % 4) s += '=';
+    var bin = atob(s), out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  function bytesToB64url(b) {
+    var s = ''; for (var i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
+    return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+  function hex(b) { return Array.prototype.map.call(new Uint8Array(b), function (x) { return ('0' + x.toString(16)).slice(-2); }).join(''); }
+  function sha(bytes) { return crypto.subtle.digest('SHA-256', bytes); }
+
+  // Characters that could hide what a line does: anything but printable ASCII, tab and newline.
+  function isOdd(cp) { return !(cp === 9 || cp === 10 || (cp >= 32 && cp <= 126)); }
+  function render(text) {
+    var pre = $('text'), odd = 0, line = 1, cur = '';
+    function flush() { if (cur) { pre.appendChild(document.createTextNode(cur)); cur = ''; } }
+    function num() { var s = document.createElement('span'); s.className = 'ln'; s.textContent = ('    ' + line).slice(-4) + '  '; pre.appendChild(s); }
+    num();
+    for (var ch of text) {
+      var cp = ch.codePointAt(0);
+      if (isOdd(cp)) {
+        flush(); odd++;
+        var b = document.createElement('span'); b.className = 'bad';
+        b.textContent = '[U+' + cp.toString(16).toUpperCase().padStart(4, '0') + ']'; pre.appendChild(b);
+      } else { cur += ch; }
+      if (cp === 10) { flush(); line++; num(); }
+    }
+    flush();
+    return odd;
+  }
+
+  async function showRequest(frag) {
+    var rbytes = b64urlToBytes(frag);
+    if (rbytes.length > 40000) throw new Error('request too large');
+    var nonce = bytesToB64url(new Uint8Array(await sha(rbytes)));
+    var r = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(rbytes));
+    var want = ['bytes', 'created', 'expires', 'host', 'lines', 'name', 'rid', 'sha256', 'text', 'v'];
+    if (JSON.stringify(Object.keys(r).sort()) !== JSON.stringify(want) || r.v !== 1) throw new Error('request has the wrong fields');
+    if (!/^[A-Za-z0-9_-]{22}$/.test(r.rid) || !/^[0-9a-f]{64}$/.test(r.sha256)) throw new Error('request ids are malformed');
+    var tbytes = new TextEncoder().encode(r.text);
+    if (tbytes.length !== r.bytes || tbytes.length > 16384) throw new Error('script size does not match');
+    if (hex(await sha(tbytes)) !== r.sha256) throw new Error('script text does not match its fingerprint');
+    var now = Math.floor(Date.now() / 1000);
+    $('f-host').textContent = r.host;
+    $('f-name').textContent = r.name + '  (chosen by the requester; not verified)';
+    $('f-sha').textContent = r.sha256.slice(0, 12) + ' ' + r.sha256.slice(12);
+    $('f-size').textContent = r.bytes + ' bytes, ' + r.lines + ' lines';
+    $('f-exp').textContent = new Date(r.expires * 1000).toLocaleTimeString() + (now > r.expires ? '  EXPIRED' : '');
+    var odd = render(r.text);
+    if (odd) { var c = $('chars'); c.className = 'warn'; c.textContent = odd + ' unusual character(s) are marked in red. Deny unless you know why they are there.'; }
+    $('req').className = '';
+    history.replaceState(null, '', PAGE);
+    $('deny').onclick = function () { sessionStorage.removeItem(KEY); $('req').className = 'hidden'; say('Denied. Nothing will run.', 'ok'); };
+    $('approve').onclick = async function () {
+      if (Math.floor(Date.now() / 1000) > r.expires) { say('This request has expired. Nothing will run.'); return; }
+      var ver = bytesToB64url(crypto.getRandomValues(new Uint8Array(32)));
+      var chal = bytesToB64url(new Uint8Array(await sha(new TextEncoder().encode(ver))));
+      sessionStorage.setItem(KEY, JSON.stringify({ clicked: true, rid: r.rid, nonce: nonce, ver: ver, t: now }));
+      var q = new URLSearchParams({ client_id: CLIENT, response_type: 'code', redirect_uri: PAGE, response_mode: 'fragment',
+        scope: 'openid profile', state: r.rid, nonce: nonce, code_challenge: chal, code_challenge_method: 'S256',
+        prompt: 'login', max_age: '0' });
+      location.assign('https://login.microsoftonline.com/' + TENANT + '/oauth2/v2.0/authorize?' + q.toString());
+    };
+  }
+
+  async function finish(params) {
+    history.replaceState(null, '', PAGE);
+    var st = JSON.parse(sessionStorage.getItem(KEY) || 'null');
+    sessionStorage.removeItem(KEY);
+    if (params.get('error')) { say('Sign-in did not complete. Nothing will run.'); return; }
+    // Isaac: post only a token from a sign-in that THIS page started after Approve was clicked.
+    if (!st || st.clicked !== true || params.get('state') !== st.rid) { say('Refused: this sign-in was not started from an approval on this page. Nothing will run.'); return; }
+    var body = new URLSearchParams({ client_id: CLIENT, grant_type: 'authorization_code', code: params.get('code') || '',
+      redirect_uri: PAGE, code_verifier: st.ver, scope: 'openid profile' });
+    var resp = await fetch('https://login.microsoftonline.com/' + TENANT + '/oauth2/v2.0/token', { method: 'POST', body: body });
+    var tok = await resp.json();
+    if (!resp.ok || typeof tok.id_token !== 'string') { say('Sign-in token exchange failed. Nothing will run.'); return; }
+    var payload = JSON.parse(new TextDecoder().decode(b64urlToBytes(tok.id_token.split('.')[1])));
+    if (payload.nonce !== st.nonce || payload.aud !== CLIENT || payload.tid !== TENANT) { say('Refused: the sign-in does not match this request. Nothing will run.'); return; }
+    var post = await fetch(RELAY + 'r/' + st.rid, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id_token: tok.id_token }) });
+    if (post.status === 201) say('Approved. The runner checks your sign-in itself before it runs anything.', 'ok');
+    else say('Could not deliver the approval (HTTP ' + post.status + '). Nothing will run.');
+  }
+
+  (async function () {
+    try {
+      var h = location.hash.slice(1);
+      if (!h) { say('No request in this link.'); return; }
+      var p = new URLSearchParams(h);
+      if (p.has('code') || p.has('error')) await finish(p); else await showRequest(h);
+    } catch (e) { history.replaceState(null, '', PAGE); say('Refused: ' + e.message + '. Nothing will run.'); }
+  })();
+})();
+</script>
+</body>
+</html>
